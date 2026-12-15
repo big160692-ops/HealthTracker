@@ -1,0 +1,17 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="icons/logo.svg">icons/logo.svg</file>
+    <file alias="icons/home.svg">icons/home.svg</file>
+    <file alias="icons/track.svg">icons/track.svg</file>
+    <file alias="icons/trends.svg">icons/trends.svg</file>
+    <file alias="icons/calendar.svg">icons/calendar.svg</file>
+    <file alias="icons/profile.svg">icons/profile.svg</file>
+    <file alias="icons/logout.svg">icons/logout.svg</file>
+    <file alias="icons/eye.svg">icons/eye.svg</file>
+    <file alias="icons/eye-off.svg">icons/eye-off.svg</file>
+    <file alias="icons/lock.svg">icons/lock.svg</file>
+    <file alias="icons/check.svg">icons/check.svg</file>
+    <file alias="icons/shield.svg">icons/shield.svg</file>
+    <file alias="icons/activity.svg">icons/activity.svg</file>
+  </qresource>
+</RCC>

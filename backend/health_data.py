@@ -1,9 +1,12 @@
 """Local health-tracking data, validation, persistence, and summaries."""
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
+import secrets
 import shutil
 import tempfile
 import uuid
@@ -26,10 +29,15 @@ def _default_data():
         for index, count in enumerate((6500, 4800, 9800, 5900, 7600, 3900, 6500))
     ]
     return {
+        "account": None,
         "user": {"greeting": "Good Morning", "name": "USER"},
         "profile": {
             "height_cm": 170,
             "weight_kg": 70.0,
+            "age": None,
+            "hobbies": [],
+            "bio": "",
+            "avatar_color": "blue",
             "blood_type": "",
             "allergies": "",
             "emergency_contact": "",
@@ -44,6 +52,13 @@ def _default_data():
         "calories": {"burned": 600, "goal": 1200},
         "calories_date": _today(),
         "steps": {"goal": 10000, "week": steps},
+        "hourly_steps": [
+            {"date": today.isoformat(), "hour": hour, "count": count}
+            for hour, count in enumerate((
+                0, 0, 0, 0, 0, 20, 180, 400, 520, 430, 380, 460,
+                540, 420, 360, 480, 560, 420, 540, 380, 240, 120, 50, 0,
+            ))
+        ],
         "tasks": [
             {"id": "morning-walk", "label": "10,000 Steps", "weight": 24, "done": True},
             {"id": "drink-water", "label": "Drink 2L Water", "weight": 22, "done": True},
@@ -72,6 +87,14 @@ def _default_data():
             {"date": _today(), "sleep_hours": 7.5, "bedtime": "23:00", "wake_time": "06:30"}
         ],
         "mood_records": [],
+        "blood_pressure_records": [
+            {"date": (today - timedelta(days=days_ago)).isoformat(),
+             "systolic": systolic, "diastolic": diastolic,
+             "category": HealthData.blood_pressure_category(systolic, diastolic)}
+            for days_ago, systolic, diastolic in (
+                (4, 124, 78), (3, 121, 80), (2, 128, 82), (1, 122, 79), (0, 118, 76)
+            )
+        ],
         "meal_records": [
             {"date": _today(), "meal": "Breakfast", "description": "Oats, berries & yogurt", "calories": 380},
             {"date": _today(), "meal": "Lunch", "description": "Grilled chicken & greens", "calories": 520},
@@ -107,6 +130,9 @@ class HealthData:
         "journal": ("journal_entries", {}),
         "appointment": ("appointments", {}),
         "steps": (None, {"count": (0, 200000)}),
+        "blood_pressure": ("blood_pressure_records", {
+            "systolic": (50, 260), "diastolic": (40, 180)
+        }),
     }
 
     def __init__(self, data_path=None):
@@ -146,12 +172,35 @@ class HealthData:
         for key in ("profile", "goals", "hydration"):
             if not isinstance(self._dashboard.get(key), dict):
                 raise ValueError("Health data field %s must be an object" % key)
+        account = self._dashboard.get("account")
+        if account is not None and not (
+            isinstance(account, dict)
+            and isinstance(account.get("username"), str) and account["username"]
+            and isinstance(account.get("salt"), str) and account["salt"]
+            and isinstance(account.get("password_hash"), str) and account["password_hash"]
+        ):
+            # Missing/invalid credentials (e.g. an older backup without a
+            # password) mean the user registers a fresh login on next launch.
+            self._dashboard["account"] = None
+            changed = True
+        for key, value in defaults["profile"].items():
+            if key not in self._dashboard["profile"]:
+                self._dashboard["profile"][key] = deepcopy(value)
+                changed = True
+        if not isinstance(self._dashboard["profile"].get("hobbies"), list):
+            self._dashboard["profile"]["hobbies"] = []
+            changed = True
+        age = self._dashboard["profile"].get("age")
+        if age is not None and (isinstance(age, bool) or not isinstance(age, int)
+                                or not 5 <= age <= 120):
+            self._dashboard["profile"]["age"] = None
+            changed = True
         self._dashboard.setdefault("hydration_date", _today())
         self._dashboard.setdefault("calories_date", _today())
         self._dashboard.setdefault("tasks_date", _today())
         for key in ("weight_records", "exercise_records", "sleep_records", "mood_records",
                     "meal_records", "medications", "journal_entries", "appointments",
-                    "reminders", "tasks"):
+                    "reminders", "tasks", "blood_pressure_records", "hourly_steps"):
             if not isinstance(self._dashboard.get(key), list):
                 raise ValueError("Health data field %s must be a list" % key)
         for appointment in self._dashboard["appointments"]:
@@ -234,12 +283,24 @@ class HealthData:
         with self._lock:
             self._rollover_daily_totals()
             result = deepcopy(self._dashboard)
+            # Never expose the password hash/salt in snapshots.
+            result["account"] = self._public_account(result.get("account"))
             today = _today()
             result["task_completion"] = self._weighted_task_completion(result["tasks"])
             result["steps"]["today"] = self._steps_for_date(result, today)
             calendar_days = self._calendar_days(result)
             result["steps"]["week"] = self._steps_week(result)
             result["steps"]["goal"] = result["goals"]["steps"]
+            result["steps"]["week_total"] = sum(
+                entry["count"] for entry in result["steps"]["week"]
+            )
+            result["steps"]["week_average"] = round(result["steps"]["week_total"] / 7)
+            result["steps"]["day"] = self._steps_day(result, today)
+            result["steps"]["day_blocks"] = self._steps_day_blocks(result["steps"]["day"])
+            result["steps"]["day_total"] = sum(
+                entry["count"] for entry in result["steps"]["day"]
+            )
+            result["blood_pressure"] = self._blood_pressure_summary(result, today)
             result["hydration"]["goal_ml"] = result["goals"]["hydration_ml"]
             result["sleep"]["today_hours"] = self._sleep_for_date(result, today)
             result["bmi"] = self._bmi(result["profile"])
@@ -247,6 +308,11 @@ class HealthData:
             result["streak"] = self._streak(result)
             result["achievements"] = self._achievements(result, today)
             result["avatar_level"] = min(5, result["health_score"] // 20)
+            result["profile"]["complete"] = self._profile_complete(result)
+            result["personal_recommendations"] = self._personal_recommendations(result, today)
+            result["recommendations_note"] = (
+                "General wellness guidance based on your profile — not medical advice."
+            )
             result["exercise_week"] = self._exercise_week(result)
             result["calorie_distribution"] = self._calorie_distribution(result)
             result["calendar_days"] = calendar_days
@@ -293,10 +359,87 @@ class HealthData:
             entry = stored.get(day.isoformat(), {})
             result.append({
                 "day": day.strftime("%a"),
+                "label": (
+                    "Today" if offset == 0 else "Yesterday" if offset == 1
+                    else day.strftime("%a")
+                ),
                 "date": day.isoformat(),
                 "count": entry.get("count", 0),
+                "current": offset == 0,
             })
         return result
+
+    @staticmethod
+    def _hour_label(hour):
+        suffix = "AM" if hour % 24 < 12 else "PM"
+        return "%d %s" % (hour % 12 or 12, suffix)
+
+    @classmethod
+    def _steps_day(cls, data, day):
+        """Today's steps per hour (24 entries); zeros until hourly steps are logged."""
+        stored = {
+            item.get("hour"): item.get("count", 0)
+            for item in data.get("hourly_steps", [])
+            if item.get("date") == day
+        }
+        return [
+            {
+                "hour": hour,
+                "label": cls._hour_label(hour),
+                "axis_label": cls._hour_label(hour),
+                "day": cls._hour_label(hour),
+                "date": day,
+                "count": stored.get(hour, 0),
+                "current": hour == datetime.now().hour,
+            }
+            for hour in range(24)
+        ]
+
+    @classmethod
+    def _steps_day_blocks(cls, day_entries):
+        """Today aggregated into eight 3-hour blocks for the daily steps chart."""
+        current_hour = datetime.now().hour
+        blocks = []
+        for start in range(0, 24, 3):
+            end = start + 3
+            blocks.append({
+                "hour": start,
+                "label": "%s–%s" % (
+                    cls._hour_label(start),
+                    "12 AM" if end == 24 else cls._hour_label(end),
+                ),
+                "axis_label": cls._hour_label(start),
+                "day": cls._hour_label(start),
+                "count": sum(entry["count"] for entry in day_entries[start:end]),
+                "current": start <= current_hour < end,
+            })
+        return blocks
+
+    @staticmethod
+    def _rescale_hourly_steps(data, day, total):
+        """Scale a date's hourly steps proportionally to a newly set daily total."""
+        records = [
+            item for item in data.get("hourly_steps", [])
+            if item.get("date") == day
+        ]
+        current = sum(item.get("count", 0) for item in records)
+        if not records or current <= 0:
+            return
+        if total == 0:
+            for item in records:
+                item["count"] = 0
+            return
+        bases, remainders = [], []
+        for item in records:
+            numerator = total * item.get("count", 0)
+            bases.append(numerator // current)
+            remainders.append(numerator % current)
+        leftover = total - sum(bases)
+        order = sorted(range(len(records)), key=lambda i: remainders[i], reverse=True)
+        for index in order[:leftover]:
+            bases[index] += 1
+        for item, count in zip(records, bases):
+            item["count"] = count
 
     @staticmethod
     def _sleep_for_date(data, day):
@@ -312,6 +455,251 @@ class HealthData:
         value = round(float(weight) / ((float(height) / 100) ** 2), 1)
         category = "Underweight" if value < 18.5 else "Normal" if value < 25 else "Overweight" if value < 30 else "Obese"
         return {"value": value, "category": category}
+
+    @staticmethod
+    def _profile_complete(data):
+        profile = data.get("profile", {})
+        name = str(data.get("user", {}).get("name", "")).strip()
+        return bool(
+            name and name.upper() != "USER"
+            and isinstance(profile.get("age"), int)
+            and profile.get("height_cm")
+            and profile.get("weight_kg")
+        )
+
+    @staticmethod
+    def _age_band(age):
+        if not isinstance(age, int) or isinstance(age, bool):
+            return "adult"
+        if age < 13:
+            return "child"
+        if age < 18:
+            return "teen"
+        if age >= 65:
+            return "older adult"
+        return "adult"
+
+    @classmethod
+    def _personal_recommendations(cls, data, today):
+        """Rule-based wellness suggestions tailored to age, hobbies, and recent data."""
+        profile = data.get("profile", {})
+        age = profile.get("age")
+        band = cls._age_band(age)
+        hobbies = [str(h) for h in profile.get("hobbies", []) if str(h).strip()]
+        hobby_text = ", ".join(hobbies)
+        recommendations = []
+
+        def add(area, title, detail, level):
+            recommendations.append({
+                "area": area, "title": title, "detail": detail, "level": level,
+            })
+
+        if not cls._profile_complete(data):
+            add("Profile", "Complete your profile",
+                "Add your name, age, height, weight, and hobbies so recommendations "
+                "can be tailored to you.", "attention")
+
+        # Steps: age-banded daily range vs. this week's average.
+        targets = {
+            "child": (10000, "10,000+"), "teen": (10000, "10,000+"),
+            "adult": (8000, "8,000–10,000"), "older adult": (6000, "6,000–8,000"),
+        }
+        low, target_text = targets[band]
+        week_average = data.get("steps", {}).get("week_average", 0)
+        if week_average >= low:
+            level, verdict = "good", "Your weekly average is in range."
+        elif week_average >= low * 0.7:
+            level, verdict = "watch", "You're close — a little more daily movement gets you there."
+        else:
+            level, verdict = "attention", "Try adding a 20-minute walk (~2,000 steps) on most days."
+        hobby_hint = ""
+        lowered = hobby_text.lower()
+        if any(word in lowered for word in ("walk", "hik", "run", "jog", "danc")):
+            hobby_hint = " Your %s hobby counts — build walks into it." % hobby_text
+        add("Steps", "Steps: aim for %s/day" % target_text,
+            "%s Week average is %s steps for %s %s.%s" % (
+                verdict, format(week_average, ","), "an" if band[0] in "aeiou" else "a",
+                band, hobby_hint), level)
+
+        # Workout: weekly minutes vs. guideline, activities matched to hobbies.
+        week_start = (date.fromisoformat(today) - timedelta(days=6)).isoformat()
+        minutes = sum(
+            item.get("duration_min", 0)
+            for item in data.get("exercise_records", [])
+            if item.get("date", "") >= week_start
+        )
+        minute_target = 420 if band == "child" else 300 if band == "teen" else 150
+        activities = {
+            "run": "running", "jog": "jogging", "swim": "swimming",
+            "cycl": "cycling", "bik": "cycling", "yoga": "yoga",
+            "gym": "strength training", "weight": "strength training",
+            "lift": "strength training", "walk": "brisk walking",
+            "hik": "hiking", "danc": "dancing", "soccer": "soccer",
+            "football": "football", "basket": "basketball", "tennis": "tennis",
+        }
+        matched = []
+        for keyword, activity in activities.items():
+            if keyword in lowered and activity not in matched:
+                matched.append(activity)
+        if band == "older adult":
+            intensity = "Keep it low-impact and moderate (comfortable walking pace, "
+            if matched:
+                intensity += "cycling, swimming, or yoga fit well"
+            else:
+                intensity += "walking, cycling, swimming, or yoga are good options"
+            intensity += ")."
+        elif band in ("child", "teen"):
+            intensity = "Active play and sports count toward the daily total."
+        else:
+            intensity = "Mix moderate cardio with strength work on 2 days."
+        if matched:
+            workout_detail = "Based on your hobbies (%s), try %s. %s" % (
+                hobby_text, " or ".join(matched[:3]), intensity)
+        else:
+            workout_detail = intensity + (
+                " Add a hobby you enjoy — walking, cycling, swimming, or yoga — "
+                "to make the routine stick." if not hobbies else
+                " Your hobbies (%s) are a great base to build sessions around."
+                % hobby_text)
+        if minutes >= minute_target:
+            workout_level = "good"
+        elif minutes >= minute_target * 0.5:
+            workout_level = "watch"
+        else:
+            workout_level = "attention"
+        add("Workout", "Workout: %s of %s min/week" % (
+                format(minutes, ","), format(minute_target, ",")),
+            "%s This week you've logged %s exercise minutes." % (
+                workout_detail, format(minutes, ",")), workout_level)
+
+        # Heart rate: resting range + estimated max from age.
+        bpm = data.get("heart_rate", {}).get("bpm")
+        if bpm is None:
+            add("Heart Rate", "Heart rate not logged",
+                "Log your resting heart rate to see how it compares with the "
+                "typical 60–100 bpm range.", "watch")
+        else:
+            level = "good" if 60 <= bpm <= 100 else "watch"
+            max_detail = ""
+            if isinstance(age, int) and not isinstance(age, bool):
+                max_detail = " Estimated max heart rate for age %d is ~%d bpm; " \
+                    "moderate effort feels like you can talk in short sentences." % (
+                        age, 220 - age)
+            add("Heart Rate", "Resting heart rate: %s bpm" % bpm,
+                "%s%s Fitness, caffeine, stress, and medication can all shift "
+                "this number." % (
+                    "Within the typical 60–100 bpm resting range."
+                    if level == "good" else "Outside the typical 60–100 bpm resting range.",
+                    max_detail), level)
+
+        # Blood pressure: latest category.
+        pressure = data.get("blood_pressure", {})
+        category = pressure.get("category", "")
+        if pressure.get("systolic") is None or not category:
+            add("Blood Pressure", "Blood pressure not logged",
+                "Log a reading to track your blood pressure category over the week.",
+                "watch")
+        else:
+            levels = {
+                "Normal": "good", "Elevated": "watch", "Stage 1": "watch",
+                "Stage 2": "attention", "Hypertensive crisis": "attention",
+            }
+            detail = "Latest reading %s/%s mmHg (%s)." % (
+                pressure["systolic"], pressure["diastolic"], category)
+            if category in ("Stage 2", "Hypertensive crisis"):
+                detail += " Please contact a healthcare professional promptly."
+            elif category == "Stage 1":
+                detail += " Regular movement, less salt, and rechecking soon can help."
+            elif category == "Elevated":
+                detail += " Keep up activity and recheck at your next reading."
+            else:
+                detail += " Keep up the routine that's working."
+            add("Blood Pressure", "Blood pressure: %s" % category, detail,
+                levels.get(category, "watch"))
+
+        # Sleep: today's hours vs. age-band guide.
+        sleep_ranges = {
+            "child": (9, 12), "teen": (8, 10), "adult": (7, 9), "older adult": (7, 8),
+        }
+        low_hours, high_hours = sleep_ranges[band]
+        slept = data.get("sleep", {}).get("today_hours", 0) or 0
+        if slept >= low_hours:
+            sleep_level = "good"
+        elif slept > 0:
+            sleep_level = "watch"
+        else:
+            sleep_level = "attention"
+        add("Sleep", "Sleep: %s-%g hours for %s" % (
+                low_hours, high_hours, band),
+            "You logged %s hours today. A consistent wind-down routine and "
+            "regular wake time help most." % (
+                ("%g" % slept) if slept else "no sleep yet"), sleep_level)
+        return recommendations
+
+    @staticmethod
+    def blood_pressure_category(systolic, diastolic):
+        """General screening category for a reading; not a diagnosis."""
+        if systolic > 180 or diastolic > 120:
+            return "Hypertensive crisis"
+        if systolic >= 140 or diastolic >= 90:
+            return "Stage 2"
+        if systolic >= 130 or diastolic >= 80:
+            return "Stage 1"
+        if systolic >= 120:
+            return "Elevated"
+        return "Normal"
+
+    @classmethod
+    def _blood_pressure_summary(cls, data, today):
+        records = sorted(
+            data.get("blood_pressure_records", []),
+            key=lambda item: item.get("date", ""),
+        )
+        week_start = (date.fromisoformat(today) - timedelta(days=6)).isoformat()
+        week_records = [item for item in records if item.get("date", "") >= week_start]
+        latest_by_day = {}
+        for item in week_records:
+            latest_by_day[item["date"]] = item
+        week = []
+        for offset in range(6, -1, -1):
+            day_date = date.fromisoformat(today) - timedelta(days=offset)
+            item = latest_by_day.get(day_date.isoformat())
+            if item is None:
+                week.append({
+                    "day": day_date.strftime("%a"), "date": day_date.isoformat(),
+                    "systolic": None, "diastolic": None, "category": "Not recorded",
+                })
+            else:
+                week.append({
+                    "day": day_date.strftime("%a"), "date": day_date.isoformat(),
+                    "systolic": item["systolic"], "diastolic": item["diastolic"],
+                    "category": cls.blood_pressure_category(
+                        item["systolic"], item["diastolic"]
+                    ),
+                })
+        latest = records[-1] if records else None
+        today_readings = [item for item in records if item.get("date") == today]
+        return {
+            "systolic": latest["systolic"] if latest else None,
+            "diastolic": latest["diastolic"] if latest else None,
+            "category": (
+                cls.blood_pressure_category(latest["systolic"], latest["diastolic"])
+                if latest else "Not recorded"
+            ),
+            "date": latest["date"] if latest else None,
+            "pulse": latest.get("pulse") if latest else None,
+            "readings_today": len(today_readings),
+            "readings_week": len(week_records),
+            "average_systolic": (
+                round(sum(item["systolic"] for item in week_records) / len(week_records))
+                if week_records else None
+            ),
+            "average_diastolic": (
+                round(sum(item["diastolic"] for item in week_records) / len(week_records))
+                if week_records else None
+            ),
+            "week": week,
+        }
 
     def _health_score(self, data, day):
         goals = data["goals"]
@@ -381,6 +769,7 @@ class HealthData:
             ("sleep_records", "sleep"), ("meal_records", "meal"),
             ("mood_records", "mood"), ("medications", "medication"),
             ("journal_entries", "journal"), ("appointments", "appointment"),
+            ("blood_pressure_records", "blood_pressure"),
         ):
             for item in data[record_list]:
                 days.setdefault(item["date"], []).append(kind)
@@ -425,15 +814,63 @@ class HealthData:
             data = self._dashboard
             if kind == "steps":
                 count = self._number(payload.get("count"), "count", 0, 200000, integer=True)
+                add_to_existing = payload.get("add", False)
+                if not isinstance(add_to_existing, bool):
+                    raise ValueError("add must be true or false")
                 week = data["steps"]["week"]
                 entry = next((item for item in week if item.get("date") == day), None)
                 if entry is None:
                     entry = {"day": date.fromisoformat(day).strftime("%a"), "date": day, "count": 0}
                     week.append(entry)
-                entry["count"] = count
-                if day == _today():
-                    if count >= data["goals"]["steps"]:
-                        data["healthy_days"][day] = True
+                if payload.get("hour") is not None:
+                    # Log steps for one hour of the day; the daily total moves by
+                    # the same delta so the daily and weekly charts agree.
+                    hour = self._number(payload.get("hour"), "hour", 0, 23, integer=True)
+                    hourly = data.setdefault("hourly_steps", [])
+                    record = next(
+                        (item for item in hourly
+                         if item.get("date") == day and item.get("hour") == hour),
+                        None,
+                    )
+                    if record is None:
+                        record = {"date": day, "hour": hour, "count": 0}
+                        hourly.append(record)
+                    new_hour_count = record["count"] + count if add_to_existing else count
+                    if new_hour_count > 200000:
+                        raise ValueError("count must be between 0 and 200000")
+                    new_total = entry["count"] + (new_hour_count - record["count"])
+                    if not 0 <= new_total <= 200000:
+                        raise ValueError("count must be between 0 and 200000")
+                    record["count"] = new_hour_count
+                    entry["count"] = new_total
+                elif add_to_existing:
+                    new_count = entry["count"] + count
+                    if new_count > 200000:
+                        raise ValueError("count must be between 0 and 200000")
+                    entry["count"] = new_count
+                    self._rescale_hourly_steps(data, day, new_count)
+                else:
+                    entry["count"] = count
+                    self._rescale_hourly_steps(data, day, count)
+                if entry["count"] >= data["goals"]["steps"]:
+                    data["healthy_days"][day] = True
+            elif kind == "blood_pressure":
+                systolic = self._number(payload.get("systolic"), "systolic", 50, 260, integer=True)
+                diastolic = self._number(payload.get("diastolic"), "diastolic", 40, 180, integer=True)
+                if systolic <= diastolic:
+                    raise ValueError("systolic must be greater than diastolic")
+                record = {
+                    "date": day, "systolic": systolic, "diastolic": diastolic,
+                    "category": self.blood_pressure_category(systolic, diastolic),
+                }
+                if payload.get("pulse") is not None:
+                    record["pulse"] = self._number(
+                        payload.get("pulse"), "pulse", 20, 250, integer=True
+                    )
+                note = self._text(payload.get("note", ""), "note", 200, required=False)
+                if note:
+                    record["note"] = note
+                data["blood_pressure_records"].append(record)
             elif kind == "weight":
                 value = self._number(payload.get("weight_kg"), "weight_kg", 20, 500)
                 data["weight_records"].append({"date": day, "weight_kg": round(value, 1)})
@@ -510,13 +947,34 @@ class HealthData:
             raise ValueError("At least one profile field is required")
         limits = {"height_cm": (80, 250), "weight_kg": (20, 500)}
         text_fields = {
-            "name": 80, "blood_type": 10, "allergies": 500,
+            "name": 80, "bio": 120, "blood_type": 10, "allergies": 500,
             "emergency_contact": 120, "medical_conditions": 1000,
         }
         updates = {}
         for key, value in payload.items():
             if key in limits:
                 updates[key] = self._number(value, key, *limits[key])
+            elif key == "age":
+                updates[key] = None if value is None else self._number(
+                    value, key, 5, 120, integer=True)
+            elif key == "hobbies":
+                if not isinstance(value, list):
+                    raise ValueError("hobbies must be a list of text values")
+                hobbies, seen = [], set()
+                for entry in value:
+                    hobby = self._text(entry, "hobby", 30)
+                    if hobby.casefold() not in seen:
+                        seen.add(hobby.casefold())
+                        hobbies.append(hobby)
+                if len(hobbies) > 10:
+                    raise ValueError("hobbies must have at most 10 entries")
+                updates[key] = hobbies
+            elif key == "avatar_color":
+                color = self._text(value, key, 20)
+                if color not in ("blue", "green", "purple", "orange", "pink"):
+                    raise ValueError(
+                        "avatar_color must be one of blue, green, purple, orange, pink")
+                updates[key] = color
             elif key in text_fields:
                 updates[key] = self._text(value, key, text_fields[key], required=False)
             else:
@@ -528,6 +986,109 @@ class HealthData:
                 self._dashboard["user"]["name"] = updates["name"] or "USER"
             self._save()
             return self.dashboard()
+
+    # --- Local login account (single user, stored in the same JSON file) ---
+
+    @staticmethod
+    def _public_account(account):
+        if isinstance(account, dict) and account.get("username"):
+            return {"has_account": True, "username": account["username"]}
+        return {"has_account": False, "username": ""}
+
+    @staticmethod
+    def _hash_password(password, salt):
+        return hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, 210000, dklen=32
+        ).hex()
+
+    @staticmethod
+    def _validate_username(value):
+        username = HealthData._text(value, "username", 40)
+        if len(username) < 3:
+            raise ValueError("Username must be at least 3 characters")
+        return username
+
+    @staticmethod
+    def _validate_password(value):
+        if not isinstance(value, str):
+            raise ValueError("password must be text")
+        if len(value) < 6:
+            raise ValueError("Password must be at least 6 characters")
+        if len(value) > 128:
+            raise ValueError("Password must be at most 128 characters")
+        return value
+
+    def _check_password(self, account, password):
+        if not isinstance(password, str) or not password:
+            return False
+        try:
+            salt = bytes.fromhex(account["salt"])
+        except (TypeError, ValueError):
+            return False
+        candidate = self._hash_password(password, salt)
+        return hmac.compare_digest(candidate, account["password_hash"])
+
+    def auth_status(self):
+        with self._lock:
+            return self._public_account(self._dashboard.get("account"))
+
+    def register_account(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("Request body must be an object")
+        username = self._validate_username(payload.get("username"))
+        password = self._validate_password(payload.get("password"))
+        with self._lock:
+            if self._dashboard.get("account"):
+                raise ValueError("A login account already exists on this device")
+            salt = secrets.token_bytes(16)
+            self._dashboard["account"] = {
+                "username": username,
+                "salt": salt.hex(),
+                "password_hash": self._hash_password(password, salt),
+                "created_at": datetime.now().astimezone().isoformat(),
+            }
+            self._save()
+            return {"ok": True, **self._public_account(self._dashboard["account"])}
+
+    def login_account(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("Request body must be an object")
+        username = payload.get("username")
+        password = payload.get("password")
+        with self._lock:
+            account = self._dashboard.get("account")
+            if not account:
+                raise ValueError("No login account exists yet — create one first")
+            username_ok = (
+                isinstance(username, str)
+                and username.strip().casefold() == account["username"].casefold()
+            )
+            if not username_ok or not self._check_password(account, password):
+                raise ValueError("Invalid username or password")
+            return {"ok": True, **self._public_account(account)}
+
+    def update_account(self, payload):
+        """Change username and/or password; requires the current password."""
+        if not isinstance(payload, dict):
+            raise ValueError("Request body must be an object")
+        with self._lock:
+            account = self._dashboard.get("account")
+            if not account:
+                raise ValueError("No login account exists yet — create one first")
+            if not self._check_password(account, payload.get("current_password")):
+                raise ValueError("Current password is incorrect")
+            new_username = account["username"]
+            if payload.get("username") is not None:
+                new_username = self._validate_username(payload.get("username"))
+            new_password = payload.get("new_password")
+            if new_password:
+                self._validate_password(new_password)
+                salt = secrets.token_bytes(16)
+                account["salt"] = salt.hex()
+                account["password_hash"] = self._hash_password(new_password, salt)
+            account["username"] = new_username
+            self._save()
+            return {"ok": True, **self._public_account(account)}
 
     def update_reminder(self, payload):
         if not isinstance(payload, dict):
@@ -623,6 +1184,17 @@ class HealthData:
                 day: next((item["count"] for item in steps if item.get("date") == day), 0)
                 for day in days
             }
+            blood_pressure = sorted(
+                (item for item in data.get("blood_pressure_records", [])
+                 if start <= item.get("date", "") <= end),
+                key=lambda item: item["date"],
+            )
+            systolic_by_day = {}
+            diastolic_by_day = {}
+            for item in blood_pressure:
+                systolic_by_day[item["date"]] = item["systolic"]
+                diastolic_by_day[item["date"]] = item["diastolic"]
+            latest_bp = blood_pressure[-1] if blood_pressure else None
             return {
                 "period": period, "start": start, "end": end,
                 "exercise_sessions": len(exercises),
@@ -633,6 +1205,25 @@ class HealthData:
                 "meals_logged": len(meals),
                 "water_ml_today": data["hydration"]["intake_ml"] if end == _today() else 0,
                 "steps_total": sum(item["count"] for item in steps),
+                "blood_pressure_readings": len(blood_pressure),
+                "blood_pressure_average_systolic": (
+                    round(sum(item["systolic"] for item in blood_pressure) / len(blood_pressure))
+                    if blood_pressure else None
+                ),
+                "blood_pressure_average_diastolic": (
+                    round(sum(item["diastolic"] for item in blood_pressure) / len(blood_pressure))
+                    if blood_pressure else None
+                ),
+                "blood_pressure_latest": (
+                    {
+                        "date": latest_bp["date"],
+                        "systolic": latest_bp["systolic"],
+                        "diastolic": latest_bp["diastolic"],
+                        "category": self.blood_pressure_category(
+                            latest_bp["systolic"], latest_bp["diastolic"]
+                        ),
+                    } if latest_bp else None
+                ),
                 "comparison": {
                     "exercise_minutes_change": sum(item["duration_min"] for item in exercises)
                         - sum(item["duration_min"] for item in previous_exercises),
@@ -650,6 +1241,8 @@ class HealthData:
                     "sleep_hours": sleep_by_day,
                     "weight_kg": weight_by_day,
                     "steps": steps_by_day,
+                    "systolic": systolic_by_day,
+                    "diastolic": diastolic_by_day,
                 },
                 "health_score": self.dashboard()["health_score"],
                 "streak": self.dashboard()["streak"],
@@ -717,7 +1310,9 @@ class HealthData:
                 ("medication", "medications"),
                 ("journal", "journal_entries"),
                 ("appointment", "appointments"),
+                ("blood_pressure", "blood_pressure_records"),
                 ("steps", "steps.week"),
+                ("steps", "hourly_steps"),
             )
             records = []
             for kind, field in sources:
@@ -807,7 +1402,23 @@ class HealthData:
                 record.get("title", "Appointment"), record.get("time", ""),
                 record.get("notes", ""),
             )
+        if kind == "blood_pressure":
+            summary = "Blood pressure: %s/%s mmHg · %s" % (
+                record.get("systolic", ""), record.get("diastolic", ""),
+                HealthData.blood_pressure_category(
+                    record.get("systolic", 0), record.get("diastolic", 0)
+                ) if record.get("systolic") else record.get("category", ""),
+            )
+            if record.get("pulse"):
+                summary += " · Pulse %s bpm" % record["pulse"]
+            if record.get("note"):
+                summary += " · %s" % record["note"]
+            return summary
         if kind == "steps":
+            if "hour" in record:
+                return "Steps (%s): %s" % (
+                    HealthData._hour_label(record["hour"]), record.get("count", 0)
+                )
             return "Steps: %s" % record.get("count", 0)
         return kind
 
@@ -845,7 +1456,10 @@ class HealthData:
                 "format": "healthtracker-backup",
                 "version": 1,
                 "created_at": datetime.now().astimezone().isoformat(),
-                "data": deepcopy(self._dashboard),
+                # Backups never carry the password hash/salt; restoring one
+                # asks the user to create a fresh login on the new device.
+                "data": {**deepcopy(self._dashboard),
+                         "account": self._public_account(self._dashboard.get("account"))},
             }
 
     @staticmethod
@@ -855,6 +1469,10 @@ class HealthData:
         data["profile"].update({
             "height_cm": None,
             "weight_kg": None,
+            "age": None,
+            "hobbies": [],
+            "bio": "",
+            "avatar_color": "blue",
             "blood_type": "",
             "allergies": "",
             "emergency_contact": "",
@@ -869,11 +1487,13 @@ class HealthData:
             for index in range(7)
         ]
         data["hydration"]["intake_ml"] = 0
+        data["hourly_steps"] = []
         data["nutrition"] = []
         data["weight_records"] = []
         data["exercise_records"] = []
         data["sleep_records"] = []
         data["mood_records"] = []
+        data["blood_pressure_records"] = []
         data["meal_records"] = []
         data["medications"] = []
         data["journal_entries"] = []

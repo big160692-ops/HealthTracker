@@ -85,6 +85,45 @@ class HealthDataTests(unittest.TestCase):
             self.data.update_profile({"height_cm": 180, "unknown": "invalid"})
         self.assertEqual(self.data.dashboard()["profile"]["height_cm"], 170)
 
+    def test_login_account_register_login_update_and_hygiene(self):
+        self.assertEqual(self.data.auth_status(),
+                         {"has_account": False, "username": ""})
+        with self.assertRaisesRegex(ValueError, "at least 6"):
+            self.data.register_account({"username": "josh", "password": "short"})
+        with self.assertRaisesRegex(ValueError, "at least 3"):
+            self.data.register_account({"username": "jo", "password": "longenough"})
+        registered = self.data.register_account(
+            {"username": "Joshua", "password": "secret6"})
+        self.assertTrue(registered["ok"])
+        self.assertEqual(self.data.auth_status(),
+                         {"has_account": True, "username": "Joshua"})
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.data.register_account({"username": "other", "password": "secret6"})
+        # Credentials never leak into snapshots or backups.
+        self.assertNotIn("password_hash", json.dumps(self.data.dashboard()))
+        self.assertNotIn("salt", json.dumps(self.data.export_backup()["data"]["account"]))
+        with self.assertRaisesRegex(ValueError, "Invalid username or password"):
+            self.data.login_account({"username": "Joshua", "password": "wrongpw"})
+        with self.assertRaisesRegex(ValueError, "Invalid username or password"):
+            self.data.login_account({"username": "nobody", "password": "secret6"})
+        self.assertTrue(self.data.login_account(
+            {"username": "joshua", "password": "secret6"})["ok"])
+        with self.assertRaisesRegex(ValueError, "incorrect"):
+            self.data.update_account(
+                {"current_password": "nope", "new_password": "newpass7"})
+        updated = self.data.update_account({
+            "current_password": "secret6", "username": "Josh",
+            "new_password": "newpass7"})
+        self.assertEqual(updated["username"], "Josh")
+        with self.assertRaisesRegex(ValueError, "Invalid username or password"):
+            self.data.login_account({"username": "Josh", "password": "secret6"})
+        self.assertTrue(self.data.login_account(
+            {"username": "Josh", "password": "newpass7"})["ok"])
+        # Persisted across reopen; clearing data removes the account.
+        self.assertEqual(HealthData(self.data_path).auth_status()["username"], "Josh")
+        self.data.delete_all_data(True)
+        self.assertFalse(self.data.auth_status()["has_account"])
+
     def test_calendar_and_report_summaries(self):
         self.data.add_record("exercise", {
             "name": "Walk", "duration_min": 20, "calories": 80
@@ -187,6 +226,91 @@ class HealthDataTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown appointment"):
             self.data.delete_appointment(appointment["id"])
 
+    def test_daily_steps_chart_series_and_hourly_logging(self):
+        snapshot = self.data.dashboard()
+        steps = snapshot["steps"]
+        # Weekly series: one bar per day, labelled relative to today.
+        self.assertEqual(len(steps["week"]), 7)
+        self.assertEqual(steps["week"][-1]["label"], "Today")
+        self.assertEqual(steps["week"][-2]["label"], "Yesterday")
+        self.assertTrue(steps["week"][-1]["current"])
+        # Daily series: 24 hourly buckets aggregated into eight 3-hour blocks,
+        # both summing to today's total (seeded hourly steps sum to 6500).
+        self.assertEqual(len(steps["day"]), 24)
+        self.assertEqual(steps["day_total"], steps["today"])
+        self.assertEqual(len(steps["day_blocks"]), 8)
+        self.assertEqual(
+            sum(block["count"] for block in steps["day_blocks"]), steps["today"])
+        self.assertEqual(
+            sum(1 for block in steps["day_blocks"] if block["current"]), 1)
+        # Full AM/PM labels (not clipped abbreviations) in axis and tooltip text.
+        self.assertEqual(steps["day"][0]["label"], "12 AM")
+        self.assertEqual(steps["day"][15]["label"], "3 PM")
+        self.assertEqual(steps["day_blocks"][0]["axis_label"], "12 AM")
+        self.assertEqual(steps["day_blocks"][0]["label"], "12 AM–3 AM")
+        self.assertEqual(steps["day_blocks"][-1]["label"], "9 PM–12 AM")
+
+        # Logging steps for an hour adds to that hour and to the daily total.
+        self.data.add_record("steps", {"count": 300, "hour": 9, "add": True})
+        steps = self.data.dashboard()["steps"]
+        self.assertEqual(steps["day"][9]["count"], 730)
+        self.assertEqual(steps["today"], 6800)
+        self.assertEqual(steps["week"][-1]["count"], 6800)
+        self.assertEqual(
+            sum(block["count"] for block in steps["day_blocks"]), 6800)
+
+        # Setting today's total rescales the hourly breakdown to match.
+        self.data.add_record("steps", {"count": 3400})
+        steps = self.data.dashboard()["steps"]
+        self.assertEqual(steps["today"], 3400)
+        self.assertEqual(steps["day_total"], 3400)
+
+        for invalid in ({"count": 10, "hour": 24}, {"count": 10, "hour": -1},
+                        {"count": 10, "hour": 9.5}, {"count": 10, "hour": True}):
+            with self.assertRaises(ValueError):
+                self.data.add_record("steps", invalid)
+
+    def test_profile_onboarding_and_personal_recommendations(self):
+        # Fresh data is incomplete (placeholder name, no age) even though the
+        # seeded demo height/weight exist.
+        snapshot = self.data.dashboard()
+        self.assertFalse(snapshot["profile"]["complete"])
+        self.assertEqual(snapshot["personal_recommendations"][0]["area"], "Profile")
+
+        self.data.update_profile({
+            "name": "Maria", "age": 72, "height_cm": 160, "weight_kg": 65,
+            "hobbies": ["Cycling", "Yoga", "cycling"], "bio": "Morning person",
+            "avatar_color": "purple",
+        })
+        snapshot = self.data.dashboard()
+        self.assertTrue(snapshot["profile"]["complete"])
+        self.assertEqual(snapshot["profile"]["hobbies"], ["Cycling", "Yoga"])
+        self.assertEqual(snapshot["user"]["name"], "Maria")
+
+        areas = {rec["area"]: rec for rec in snapshot["personal_recommendations"]}
+        self.assertEqual(set(areas), {"Steps", "Workout", "Heart Rate",
+                                      "Blood Pressure", "Sleep"})
+        # Older-adult step range and low-impact workout advice from hobbies.
+        self.assertIn("6,000–8,000", areas["Steps"]["title"])
+        self.assertIn("cycling", areas["Workout"]["detail"].lower())
+        self.assertIn("low-impact", areas["Workout"]["detail"])
+        # Age-derived heart-rate guidance.
+        self.assertIn("~148 bpm", areas["Heart Rate"]["detail"])
+
+        reopened = HealthData(self.data_path).dashboard()
+        self.assertEqual(reopened["profile"]["age"], 72)
+        self.assertTrue(reopened["profile"]["complete"])
+
+        for invalid in (
+            {"age": 4}, {"age": 121}, {"age": "30"}, {"age": True},
+            {"hobbies": "cycling"}, {"hobbies": ["x" * 31]},
+            {"hobbies": [""]}, {"avatar_color": "red"}, {"bio": "x" * 121},
+        ):
+            with self.assertRaises(ValueError):
+                self.data.update_profile(invalid)
+        # Rejected updates leave the stored profile untouched.
+        self.assertEqual(self.data.dashboard()["profile"]["age"], 72)
+
     def test_daily_totals_and_tasks_roll_over(self):
         self.data._dashboard["hydration"]["intake_ml"] = 1950
         self.data._dashboard["hydration_date"] = "2000-01-01"
@@ -225,6 +349,42 @@ class HealthAPITests(unittest.TestCase):
             dashboard = json.load(response)
         self.assertEqual(dashboard["heart_rate"]["bpm"], 76)
         self.assertEqual(len(dashboard["steps"]["week"]), 7)
+
+    def test_auth_endpoints(self):
+        def post_raw(path, body):
+            request = Request(
+                self.base_url + path,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            return urlopen(request)
+
+        with urlopen(self.base_url + "/api/auth/status") as response:
+            self.assertEqual(json.load(response),
+                             {"has_account": False, "username": ""})
+        with post_raw("/api/auth/register",
+                      {"username": "Joshua", "password": "secret6"}) as response:
+            self.assertEqual(response.status, 201)
+            self.assertEqual(json.load(response)["username"], "Joshua")
+        with self.assertRaises(HTTPError) as conflict:
+            post_raw("/api/auth/register",
+                     {"username": "other", "password": "secret6"})
+        self.assertEqual(conflict.exception.code, 409)
+        with self.assertRaises(HTTPError) as denied:
+            post_raw("/api/auth/login",
+                     {"username": "Joshua", "password": "wrongpw"})
+        self.assertEqual(denied.exception.code, 401)
+        with post_raw("/api/auth/login",
+                      {"username": "Joshua", "password": "secret6"}) as response:
+            self.assertTrue(json.load(response)["ok"])
+        with post_raw("/api/auth/update", {
+            "current_password": "secret6", "new_password": "newpass7",
+        }) as response:
+            self.assertTrue(json.load(response)["ok"])
+        with urlopen(self.base_url + "/api/auth/status") as response:
+            self.assertEqual(json.load(response),
+                             {"has_account": True, "username": "Joshua"})
 
     def test_task_and_hydration_endpoints(self):
         request = Request(

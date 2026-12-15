@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/embedded">
+        <file alias="@HEALTHTRACKER_API_NAME@">@HEALTHTRACKER_EMBEDDED_API@</file>
+    </qresource>
+</RCC>

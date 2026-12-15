@@ -1,3 +1,45 @@
+# Build directories
 /build/
+/build-*/
+/HealthTracker.AppDir/
+/HealthTracker.app/
+/HealthTracker-*.AppImage
+/HealthTracker-*.dmg
+/HealthTracker-*.zip
+/HealthTracker-portable/
+/dist/
+
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Distribution artifacts
+*.spec
+*.iss
+*.exe
+/embedded/
+/build-api/
+
+# Qt
+*.qm
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# Logs
+*.log

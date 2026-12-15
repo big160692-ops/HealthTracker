@@ -28,6 +28,8 @@ class HealthRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/api/health":
             self._send_json(200, {"status": "ok"})
+        elif path == "/api/auth/status":
+            self._send_json(200, self.server.store.auth_status())
         elif path == "/api/dashboard":
             self._send_json(200, self.server.store.dashboard())
         elif path == "/api/report":
@@ -107,6 +109,21 @@ class HealthRequestHandler(BaseHTTPRequestHandler):
                 )
             return
 
+        if path == "/api/auth/register":
+            self._send_auth_result(
+                lambda: self.server.store.register_account(self._read_json()), 201)
+            return
+
+        if path == "/api/auth/login":
+            self._send_auth_result(
+                lambda: self.server.store.login_account(self._read_json()), 200)
+            return
+
+        if path == "/api/auth/update":
+            self._send_auth_result(
+                lambda: self.server.store.update_account(self._read_json()), 200)
+            return
+
         if path == "/api/backup/restore":
             self._send_store_result(
                 lambda: self.server.store.restore_backup(
@@ -138,7 +155,7 @@ class HealthRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        record_match = re.fullmatch(r"/api/records/([a-z]+)", path)
+        record_match = re.fullmatch(r"/api/records/([a-z_]+)", path)
         if record_match:
             kind = record_match.group(1)
             self._send_store_result(
@@ -201,6 +218,23 @@ class HealthRequestHandler(BaseHTTPRequestHandler):
             ]),
         )
         return {"recommendation": TakoyoClient().recommend(message)}
+
+    def _send_auth_result(self, operation, success_status):
+        try:
+            result = operation()
+        except ValueError as error:
+            message = str(error)
+            if "already exists" in message:
+                status = 409
+            elif "Invalid username or password" in message or "incorrect" in message:
+                status = 401
+            elif "No login account" in message:
+                status = 404
+            else:
+                status = 400
+            self._send_json(status, {"error": message})
+            return
+        self._send_json(success_status, result)
 
     def _send_store_result(self, operation):
         try:
